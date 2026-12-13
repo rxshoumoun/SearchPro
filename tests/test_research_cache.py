@@ -41,16 +41,49 @@ class ResearchCacheTests(unittest.TestCase):
         self.assertEqual(run_workflow.call_count, 0)
         self.assertLess(elapsed, 1.0)
 
+    def test_cache_is_scoped_to_the_selected_model(self):
+        google_workflow = Mock(return_value={"final_report": "Gemini report"})
+        ollama_workflow = Mock(return_value={"final_report": "Ollama report"})
+
+        google_result = get_or_run_research(
+            "same topic",
+            self.database,
+            google_workflow,
+            cache_namespace="google:gemini",
+        )
+        ollama_result = get_or_run_research(
+            "same topic",
+            self.database,
+            ollama_workflow,
+            cache_namespace="ollama:qwen3.5:4b",
+        )
+
+        self.assertEqual(google_result["report"], "Gemini report")
+        self.assertEqual(ollama_result["report"], "Ollama report")
+        self.assertFalse(google_result["cached"])
+        self.assertFalse(ollama_result["cached"])
+
+        cached_ollama = get_or_run_research(
+            "same topic",
+            self.database,
+            Mock(side_effect=AssertionError("cached report should be reused")),
+            cache_namespace="ollama:qwen3.5:4b",
+        )
+        self.assertEqual(cached_ollama["report"], "Ollama report")
+        self.assertTrue(cached_ollama["cached"])
+
     def test_new_report_is_stored_with_hash_and_timestamp(self):
         run_workflow = Mock(return_value={"final_report": "new report"})
 
         result = get_or_run_research("new topic", self.database, run_workflow)
 
         self.assertEqual(run_workflow.call_count, 1)
+        self.assertIsNotNone(result["id"])
         self.assertEqual(result["report"], "new report")
         self.assertFalse(result["cached"])
 
         cached = self.database.get_cached_report(" NEW   TOPIC ")
+        self.assertEqual(cached["id"], result["id"])
         self.assertEqual(cached["report"], "new report")
         self.assertTrue(cached["date"])
 
@@ -63,6 +96,26 @@ class ResearchCacheTests(unittest.TestCase):
         self.assertIsNotNone(row)
         self.assertEqual(row[0], Database._hash_topic("new topic"))
         self.assertTrue(row[1])
+
+    def test_rename_and_delete_target_only_the_selected_report(self):
+        first_id = self.database.cache_research("same topic", "first report")
+        second_id = self.database.cache_research("same topic", "second report")
+
+        self.database.rename_report(first_id, "Renamed report")
+        with self.assertRaisesRegex(ValueError, "cannot be empty"):
+            self.database.rename_report(first_id, "  ")
+
+        self.database.delete_report(second_id)
+
+        reports = self.database.get_recent_research()
+        self.assertEqual(
+            [(report["id"], report["topic"]) for report in reports],
+            [(first_id, "Renamed report")],
+        )
+        cached = self.database.get_cached_report("same topic")
+        self.assertEqual(cached["id"], first_id)
+        self.assertEqual(cached["topic"], "Renamed report")
+        self.assertEqual(cached["report"], "first report")
 
     def test_history_query_uses_created_at_index(self):
         with self.database._connection() as connection:

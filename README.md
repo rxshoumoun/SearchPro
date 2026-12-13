@@ -8,6 +8,7 @@ An AI-powered research assistant that generates comprehensive reports using a mu
 - 🌐 SearXNG search results enriched with extracted Markdown page content
 - 📊 Real-time progress tracking
 - 💾 SQLite cache keyed by normalized topic hash; repeated topics return without an LLM call
+- 🗂️ Browse, rename, and delete previous reports
 - 📝 Export reports in Markdown or Plain Text
 - 🔄 Access to previous research history
 - 📄 Upload PDFs, extract text from every page, and download the extracted text
@@ -15,7 +16,7 @@ An AI-powered research assistant that generates comprehensive reports using a mu
 ## Requirements
 
 - Python 3.8+
-- Google API Key with Gemini API access
+- Ollama with the `qwen3.5:4b` model, or a Google API key with Gemini API access
 - Git
 ### Dependencies 
 - streamlit (1.28.0 and above)
@@ -49,19 +50,30 @@ pip install -r requirements.txt
    $env:SEARXNG_URL = "http://localhost:8080"
    ```
 
-4. Run the application:
+4. For local inference, install and start Ollama, then download the model:
+
+   ```powershell
+   ollama pull qwen3.5:4b
+   ```
+
+   Ollama's default endpoint is `http://localhost:11434`; set the endpoint in
+   the app sidebar if your Ollama server uses a different address. Alternatively,
+   select Google Gemini and enter your API key.
+
+5. Run the application:
 ```bash
-streamlit run main.py
+streamlit run src/main.py
 ```
 
 ## Usage
 
-1. Enter your Google API key in the sidebar
-2. Optionally upload a PDF to view and download its extracted text
-3. Input your research topic
-4. Click "Run Research"
-5. Wait for all three phases to complete
-6. Download your report in preferred format
+1. Select Ollama (local) or Google Gemini in the sidebar
+2. If using Gemini, enter your Google API key
+3. Optionally upload a PDF to view and download its extracted text
+4. Input your research topic
+5. Click "Run Research"
+6. Wait for all three phases to complete
+7. Download your report in preferred format
 
 ## Project Structure
 

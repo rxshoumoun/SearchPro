@@ -11,13 +11,19 @@ def get_or_run_research(
     topic: str,
     database: Database,
     run_workflow: Callable[[], Optional[dict]],
+    cache_namespace: Optional[str] = None,
 ) -> Optional[dict]:
-    cached_report = database.get_cached_report(topic)
+    cached_report = database.get_cached_report(topic, cache_namespace)
     if cached_report is not None:
         if is_error_report(cached_report["report"]):
-            database.delete_cached_report(topic, cached_report["report"])
+            database.delete_cached_report(
+                topic,
+                cached_report["report"],
+                cache_namespace,
+            )
         else:
             return {
+                "id": cached_report["id"],
                 "topic": topic,
                 "report": cached_report["report"],
                 "date": cached_report["date"],
@@ -32,8 +38,9 @@ def get_or_run_research(
     if is_error_report(report):
         return None
 
-    database.cache_research(topic, report)
+    report_id = database.cache_research(topic, report, cache_namespace)
     return {
+        "id": report_id,
         "topic": topic,
         "report": report,
         "date": "Just now",

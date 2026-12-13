@@ -5,21 +5,21 @@ def show_documentation():
     
     st.header("Getting Started")
     st.markdown("""
-    1. **API Key Setup**
-        - Get your Google API key from [Google Cloud Console](https://console.cloud.google.com/)
-        - Enable the Gemini API for your project
-        - Enter the API key in the sidebar configuration
+    1. **Model Setup**
+        - Select Ollama (local) and pull `qwen3.5:4b` with `ollama pull qwen3.5:4b`,
+          or select Google Gemini and enter your Google API key in the sidebar
+        - Ollama defaults to `http://localhost:11434`; change the URL if needed
     
     2. **Running a Research Query**
-        - Enter your research topic in the input field
-        - Click "Run Research" to start the process
+        - Type a research question in the chat composer at the bottom of the page
+        - Or choose one of the suggested research prompts
         - Watch as the AI team works through three phases:
             * 🔍 Research Phase
             * 📊 Analysis Phase
             * 📝 Writing Phase
 
     3. **Extracting PDF Text**
-        - Upload a PDF in the Research tab
+        - Expand "Attach a PDF" on the Research page
         - View or download the extracted text from all pages
     
     4. **Viewing Results**
@@ -30,7 +30,8 @@ def show_documentation():
     
     5. **Managing Reports**
         - Access previous reports from the sidebar
-        - Clear output using the "Clear Previous Output" button
+        - Use the pencil button to rename a report or the trash button to delete it
+        - Select "New research" to clear the current report
         - Each report is automatically saved for future reference
     """)
     
@@ -44,6 +45,7 @@ def show_documentation():
     - **Automatic Caching**
         * All research results are cached
         * Quick access to previous reports
+        * Rename or delete reports from the history list
     
     - **Export Options**
         * Markdown format with formatting
@@ -62,10 +64,10 @@ def show_documentation():
     st.markdown("""
     **Common Issues:**
     
-    1. **API Key Error**
-        - Ensure your API key is valid
-        - Check if the Gemini API is enabled
-        - Verify your project has billing enabled
+    1. **Model Connection Error**
+        - For Ollama, verify the Ollama server is running and `qwen3.5:4b` is pulled
+        - Confirm the Ollama URL in the sidebar is correct
+        - For Gemini, verify your API key and Gemini API access
     
     2. **No Results**
         - Try rephrasing your research topic

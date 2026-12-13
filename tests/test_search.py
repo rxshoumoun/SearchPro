@@ -3,6 +3,7 @@ import sys
 from threading import Event
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from langchain_core.messages import AIMessage, HumanMessage
@@ -10,9 +11,11 @@ from langchain_core.runnables import RunnableLambda
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from app_logging import invoke_with_timing
 from agents import (
     APITokenLimitError,
     create_analyst_agent,
+    create_llm,
     create_research_agent,
     create_writer_agent,
     run_research_team,
@@ -21,6 +24,31 @@ from search_utils import append_sources_section, search_searxng
 
 
 class SearXNGSearchTests(unittest.TestCase):
+    @patch("agents.ChatOllama")
+    def test_create_llm_configures_qwen_ollama_endpoint(self, ollama):
+        create_llm(provider="ollama", model="qwen3.5:4b", base_url="http://ollama:11434")
+
+        ollama.assert_called_once_with(
+            model="qwen3.5:4b",
+            temperature=0.1,
+            base_url="http://ollama:11434",
+        )
+
+    @patch.dict(os.environ, {"GOOGLE_API_KEY": "test-key"})
+    @patch("agents.ChatGoogleGenerativeAI")
+    def test_create_llm_preserves_google_provider(self, google):
+        create_llm(provider="google", model="gemini-test")
+
+        google.assert_called_once_with(
+            model="gemini-test",
+            temperature=0.1,
+            api_key="test-key",
+        )
+
+    def test_create_llm_rejects_unknown_provider(self):
+        with self.assertRaisesRegex(ValueError, "Unsupported LLM provider"):
+            create_llm(provider="unknown")
+
     def test_sources_section_is_numbered_deduplicated_and_last(self):
         report = append_sources_section(
             "Research report",
@@ -121,6 +149,71 @@ class SearXNGSearchTests(unittest.TestCase):
             timeout=10,
         )
 
+    @patch("search_utils.logger.info")
+    @patch("search_utils.trafilatura.fetch_url", return_value=None)
+    @patch("search_utils.requests.get")
+    def test_search_timing_logs_counts_without_sensitive_content(
+        self, get, _fetch_url, log_info
+    ):
+        response = Mock()
+        response.json.return_value = {
+            "results": [{
+                "title": "Private title",
+                "url": "https://private.example.test/article",
+                "content": "Private page contents",
+            }]
+        }
+        get.return_value = response
+
+        search_searxng("private research query")
+
+        records = [
+            call.args[0] % call.args[1:]
+            for call in log_info.call_args_list
+        ]
+        combined_records = "\n".join(records)
+        self.assertIn("search_api_completed", combined_records)
+        self.assertIn("search_page_extraction_completed", combined_records)
+        self.assertIn("pages_attempted=1", combined_records)
+        for private_value in (
+            "private research query",
+            "Private title",
+            "https://private.example.test/article",
+            "Private page contents",
+        ):
+            self.assertNotIn(private_value, combined_records)
+
+    @patch("app_logging.logger.info")
+    def test_llm_timing_logs_metrics_without_prompt_or_response(self, log_info):
+        private_prompt = "Private prompt content"
+        private_response = "Private model response"
+        chain = Mock()
+        chain.invoke.return_value = AIMessage(
+            content=private_response,
+            usage_metadata={"input_tokens": 11, "output_tokens": 7, "total_tokens": 18},
+            response_metadata={
+                "total_duration": 2_500_000_000,
+                "eval_count": 7,
+            },
+        )
+
+        result = invoke_with_timing(
+            chain,
+            "writer",
+            {"messages": [HumanMessage(content=private_prompt)]},
+        )
+
+        self.assertEqual(result.content, private_response)
+        chain.invoke.assert_called_once()
+        log_message, *log_args = log_info.call_args.args
+        record = log_message % tuple(log_args)
+        self.assertIn("llm_call_completed", record)
+        self.assertIn("input_tokens=11", record)
+        self.assertIn("output_tokens=7", record)
+        self.assertIn("eval_count", record)
+        self.assertNotIn(private_prompt, record)
+        self.assertNotIn(private_response, record)
+
     @patch("agents.search_searxng")
     def test_researcher_prompt_contains_numbered_sources(self, search):
         sources = [
@@ -163,6 +256,9 @@ class SearXNGSearchTests(unittest.TestCase):
             "2. Source Two\nURL: https://example.com/two\nPage content: Second source text.",
             captured_prompts[0],
         )
+        self.assertIn("Explain the following topic using the provided evidence", captured_prompts[0])
+        self.assertIn("search activity itself is not", captured_prompts[0])
+        self.assertIn("part of the requested answer", captured_prompts[0])
         self.assertEqual(result["findings"]["research"]["search_results"], sources)
 
     def test_writer_prompt_treats_latex_braces_as_literal_text(self):
@@ -199,9 +295,11 @@ class SearXNGSearchTests(unittest.TestCase):
         self.assertTrue(result["final_report"].endswith(
             "[1] Source One - https://example.com/one"
         ))
-        self.assertIn("bracketed source", captured_prompts[0])
-        self.assertIn("Base factual claims only on the supplied retrieved search evidence", captured_prompts[0])
-        self.assertIn("not\n           on training data", captured_prompts[0])
+        self.assertIn("bracketed citations", captured_prompts[0])
+        self.assertIn("Write a substantive report that answers this topic", captured_prompts[0])
+        self.assertIn("Do not include sections or commentary about search activity", captured_prompts[0])
+        self.assertIn("Prioritize information about the topic itself", captured_prompts[0])
+        self.assertIn("working notes; do not turn their descriptions", captured_prompts[0])
         self.assertIn("1. Source One\nURL: https://example.com/one", captured_prompts[0])
         self.assertIn("Page content: First source text.", captured_prompts[0])
         self.assertIn(r"\begin{aligned}", captured_prompts[0])
@@ -237,7 +335,8 @@ class SearXNGSearchTests(unittest.TestCase):
         result = analyst(state)
 
         self.assertEqual(result["findings"]["analysis"]["analysis_summary"], "Evidence-based analysis")
-        self.assertIn("not on training data", captured_prompts[0])
+        self.assertIn("topic-focused analysis of: research topic", captured_prompts[0])
+        self.assertIn("search speed, source counts", captured_prompts[0])
         self.assertIn(
             "1. Source One\nURL: https://example.com/one\nPage content: First source text.",
             captured_prompts[0],
