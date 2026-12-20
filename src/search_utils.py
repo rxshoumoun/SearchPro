@@ -1,11 +1,45 @@
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from time import perf_counter
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
 import requests
 import trafilatura
 from app_logging import logger
+
+MAX_RESULTS = 5
+MAX_SNIPPET_CHARS = 2000
+PAGE_FETCH_WORKERS = MAX_RESULTS
+
+
+def _extract_page(result: Dict[str, str]) -> Tuple[Optional[Dict[str, str]], bool, bool]:
+    """Fetch and extract one search result page. Safe to run in a worker thread."""
+    title = result.get("title", "").strip()
+    url = result.get("url", "").strip()
+    snippet = result.get("content", "").strip()
+    if not title or not url:
+        return None, False, False
+
+    extracted = False
+    try:
+        downloaded = trafilatura.fetch_url(url)
+        if downloaded:
+            page_text = trafilatura.extract(
+                downloaded,
+                output_format="markdown",
+            )
+            if page_text:
+                snippet = page_text.strip()
+                extracted = True
+    except Exception:
+        # Keep the search snippet when a page cannot be fetched or parsed.
+        pass
+
+    if snippet:
+        snippet = snippet[:MAX_SNIPPET_CHARS]
+        return {"title": title, "url": url, "snippet": snippet}, True, extracted
+    return None, True, extracted
 
 
 def search_searxng(topic: str) -> List[Dict[str, str]]:
@@ -28,10 +62,11 @@ def search_searxng(topic: str) -> List[Dict[str, str]]:
         )
         raise
 
+    candidates = results[:MAX_RESULTS]
     logger.info(
         "search_api_completed duration_ms=%.2f candidate_count=%d",
         (perf_counter() - request_started_at) * 1000,
-        min(len(results), 5),
+        len(candidates),
     )
 
     formatted_results = []
@@ -39,30 +74,18 @@ def search_searxng(topic: str) -> List[Dict[str, str]]:
     pages_extracted = 0
     extraction_started_at = perf_counter()
     try:
-        for result in results[:5]:
-            title = result.get("title", "").strip()
-            url = result.get("url", "").strip()
-            snippet = result.get("content", "").strip()
-            if not title or not url:
-                continue
-
-            pages_attempted += 1
-            downloaded = trafilatura.fetch_url(url)
-            if downloaded:
-                extracted = trafilatura.extract(
-                    downloaded,
-                    output_format="markdown",
-                )
-                if extracted:
-                    snippet = extracted.strip()
-                    pages_extracted += 1
-
-            if snippet:
-                formatted_results.append({
-                    "title": title,
-                    "url": url,
-                    "snippet": snippet,
-                })
+        if candidates:
+            with ThreadPoolExecutor(max_workers=PAGE_FETCH_WORKERS) as executor:
+                page_results = list(executor.map(_extract_page, candidates))
+        else:
+            page_results = []
+        for page, attempted, extracted in page_results:
+            if attempted:
+                pages_attempted += 1
+            if extracted:
+                pages_extracted += 1
+            if page:
+                formatted_results.append(page)
     except Exception as error:
         logger.warning(
             "search_page_extraction_failed duration_ms=%.2f pages_attempted=%d "

@@ -31,6 +31,12 @@ class SearXNGSearchTests(unittest.TestCase):
         ollama.assert_called_once_with(
             model="qwen3.5:4b",
             temperature=0.1,
+            top_p=0.8,
+            top_k=20,
+            repeat_penalty=1.1,
+            num_predict=512,
+            reasoning=False,
+            keep_alive="30m",
             base_url="http://ollama:11434",
         )
 

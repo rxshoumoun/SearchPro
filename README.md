@@ -6,7 +6,9 @@ An AI-powered research assistant that generates comprehensive reports using a mu
 
 - 🔍 Multi-agent research system (Researcher, Analyst, Writer)
 - 🌐 SearXNG search results enriched with extracted Markdown page content
-- 📊 Real-time progress tracking
+- 📊 Real-time progress tracking with a workflow graph
+- ⚙️ Background job queue and worker thread
+- ⚡ Parallel page fetching for faster searches
 - 💾 SQLite cache keyed by normalized topic hash; repeated topics return without an LLM call
 - 🗂️ Browse, rename, and delete previous reports
 - 📝 Export reports in Markdown or Plain Text
@@ -16,7 +18,7 @@ An AI-powered research assistant that generates comprehensive reports using a mu
 ## Requirements
 
 - Python 3.8+
-- Ollama with the `qwen3.5:4b` model, or a Google API key with Gemini API access
+- Ollama with the `qwen3.5:4b` model (default), or a Google API key with Gemini API access
 - Git
 ### Dependencies 
 - streamlit (1.28.0 and above)
@@ -81,10 +83,14 @@ streamlit run src/main.py
 searchpro/
 ├── main.py           # Main application
 ├── agents.py         # AI agents implementation
+├── job_queue.py      # Background queue and worker
+├── graph_ui.py       # Plotly workflow graph UI
 ├── database.py       # Database operations
 ├── documentation.py  # App documentation
 ├── styles.py         # UI styling
 └── utils.py         # Helper functions
+
+See `srs.md` for detailed information about every tool and library.
 ```
 
 ## Contributing

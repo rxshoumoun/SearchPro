@@ -76,8 +76,9 @@ def show_documentation():
     
     3. **Slow Response**
         - Complex topics may take longer to process
-        - Multiple agents work sequentially
-        - Wait for all phases to complete
+        - Pages are downloaded in parallel and stages run in a fixed order
+        - Watch the workflow graph to see the current stage
+        - If a job is queued, wait for the active job to finish
     """)
     
     st.header("Contact & Support")

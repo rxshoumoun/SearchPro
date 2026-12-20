@@ -1,17 +1,35 @@
+# Web UI and state
 streamlit>=1.28.0
+
+# LangChain core and provider integrations
 langchain>=0.1.0
 langchain-core>=0.1.0
 langchain-google-genai>=1.0.0
 langchain-groq>=0.1.0
 langchain-ollama>=0.1.0
+
+# Agent workflow graph
 langgraph>=0.1.0
+
+# RAG: local Ollama embeddings (nomic-embed-text) via langchain-ollama
+# (already listed above as langchain-ollama)
+
+# Typing helpers for agent state
 typing-extensions>=4.5.0
+
+# Load .env configuration
 python-dotenv>=1.0.0
+
+# Workflow graph UI
 plotly>=5.15.0
-pandas>=1.5.0
+
+# HTTP search and PDF parsing
 requests>=2.28.0
 trafilatura>=1.12.0
 pypdf>=5.0.0
+
+# Optional data helpers kept for compatibility
+pandas>=1.5.0
 
 # Optional for enhanced search capabilities
 # serper-python>=1.0.0

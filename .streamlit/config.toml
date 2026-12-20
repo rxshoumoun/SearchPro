@@ -3,3 +3,6 @@ toolbarMode = "auto"
 
 [browser]
 gatherUsageStats = false
+
+[logger]
+level = "critical"

@@ -1,7 +1,7 @@
 import streamlit as st
 import os
 import time
-from threading import Event, Lock, Thread
+from threading import Event, Lock
 from dotenv import load_dotenv
 from pypdf.errors import PyPdfError
 from agents import APITokenLimitError, run_research_team
@@ -12,6 +12,15 @@ from pdf_utils import extract_pdf_text
 from styles import PAGE_CONFIG, apply_custom_styling
 from research_service import get_or_run_research, is_error_report
 from app_logging import configure_logging, logger
+from graph_ui import render_workflow_graph
+from job_queue import get_job_queue
+
+
+STAGE_NAMES = {
+    "researcher": "Researcher",
+    "analyst": "Analyst",
+    "writer": "Writer",
+}
 
 
 def _update_research_job(job, **updates):
@@ -29,6 +38,18 @@ def _run_research_job(job, topic, provider, model, base_url, api_key, database):
     cancel_event = job["cancel_event"]
     job_started_at = time.perf_counter()
     logger.info("research_job_started provider=%s model=%s", provider, model)
+
+    def update_live_progress(stage, progress, message, partial=None):
+        if cancel_event.is_set():
+            return
+        updates = {
+            "current_agent": stage,
+            "progress": progress,
+            "status_message": message,
+        }
+        if partial is not None:
+            updates["partial_output"] = partial
+        _update_research_job(job, **updates)
 
     def update_progress(state):
         if cancel_event.is_set():
@@ -48,7 +69,12 @@ def _run_research_job(job, topic, provider, model, base_url, api_key, database):
                 current_agent,
                 (time.perf_counter() - job_started_at) * 1000,
             )
-            _update_research_job(job, progress=progress, status_message=message)
+            _update_research_job(
+                job,
+                progress=progress,
+                status_message=message,
+                current_agent=current_agent,
+            )
 
     def run_workflow():
         if provider == "google" and not api_key:
@@ -67,14 +93,18 @@ def _run_research_job(job, topic, provider, model, base_url, api_key, database):
             progress=0.05,
             status_message="Searching the web and gathering research...",
         )
-        return run_research_team(
+        result = run_research_team(
             topic,
             callback=update_progress,
             cancel_event=cancel_event,
             provider=provider,
             model=model,
             base_url=base_url,
+            on_progress=update_live_progress,
         )
+        if cancel_event.is_set():
+            return None
+        return result
 
     try:
         result = get_or_run_research(
@@ -83,7 +113,9 @@ def _run_research_job(job, topic, provider, model, base_url, api_key, database):
             run_workflow,
             cache_namespace=f"{provider}:{model}",
         )
-        if result is not None:
+        if cancel_event.is_set():
+            _update_research_job(job, cancelled=True, status_message="Search stopped.")
+        elif result is not None:
             logger.info("research_result_ready cache_hit=%s", result["cached"])
             _update_research_job(
                 job,
@@ -265,7 +297,7 @@ if active_page == "Documentation":
     show_documentation()
 else:
     active_job = st.session_state.get("research_job")
-    search_running = bool(active_job and active_job["thread"].is_alive())
+    search_running = bool(active_job and not active_job.get("done"))
     current_report = st.session_state.get("current_report")
     selected_report = st.session_state.get("selected_report")
     report_entry = current_report or selected_report
@@ -343,28 +375,35 @@ else:
             "cancel_event": Event(),
             "lock": Lock(),
             "progress": 0.0,
+            "current_agent": "",
             "status_message": "Starting research...",
         }
-        job["thread"] = Thread(
-            target=_run_research_job,
-            args=(job, topic.strip(), provider, model, base_url, api_key, db),
-            daemon=True,
-        )
         st.session_state["research_job"] = job
         st.session_state.pop("current_report", None)
         st.session_state.pop("selected_report", None)
-        job["thread"].start()
+        get_job_queue().submit(
+            job,
+            _run_research_job,
+            topic.strip(),
+            provider,
+            model,
+            base_url,
+            api_key,
+            db,
+        )
         search_running = True
 
     job = st.session_state.get("research_job")
     if job:
-        thread = job["thread"]
-        if thread.is_alive():
+        if not job.get("done"):
             st.subheader("Research in progress")
             st.caption("The researcher, analyst, and writer are working through your question.")
+            graph_container = st.empty()
             progress_bar = st.progress(0.0)
             status_message = st.empty()
-            stop_clicked = st.button(
+            stop_container = st.empty()
+            partial_container = st.empty()
+            stop_clicked = stop_container.button(
                 "Stop research",
                 key="stop_research",
                 disabled=job["cancel_event"].is_set(),
@@ -376,14 +415,53 @@ else:
                     status_message="Stop requested. Waiting for the current model request to finish...",
                 )
 
-            while thread.is_alive():
+            last_graph_key = None
+            last_partial = None
+            while not job.get("done"):
                 with job["lock"]:
                     progress = job["progress"]
                     message = job["status_message"]
+                    current_agent = job.get("current_agent", "")
+                    job_status = job.get("status", "queued")
+                    queue_position = job.get("queue_position", 0)
+                    partial_output = job.get("partial_output", "")
+                cancel_requested = job["cancel_event"].is_set()
+                if job_status == "queued":
+                    message = f"Queued... position {queue_position}"
+                elif cancel_requested:
+                    message = "Stopping research..."
+                stage_label = "Stopping" if cancel_requested else STAGE_NAMES.get(current_agent, "Starting")
+                elapsed = time.time() - job.get("started_at", time.time())
                 progress_bar.progress(progress)
-                status_message.info(message)
+                if cancel_requested:
+                    status_message.warning(f"Stage: {stage_label} · {elapsed:.0f}s · {message}")
+                else:
+                    status_message.info(f"Stage: {stage_label} · {elapsed:.0f}s · {message}")
+                graph_key = (current_agent, round(progress, 2), cancel_requested)
+                if graph_key != last_graph_key:
+                    render_workflow_graph(
+                        graph_container,
+                        current_agent=current_agent,
+                        progress=progress,
+                        active=progress < 1.0 and not cancel_requested,
+                        cancelled=cancel_requested,
+                        key=f"workflow_graph_active_{current_agent}_{int(progress * 100)}_{int(cancel_requested)}",
+                    )
+                    last_graph_key = graph_key
+                if (
+                    partial_output
+                    and partial_output != last_partial
+                    and current_agent == "writer"
+                    and not cancel_requested
+                ):
+                    partial_container.markdown(partial_output)
+                    last_partial = partial_output
                 time.sleep(0.25)
-            thread.join()
+            graph_container.empty()
+            progress_bar.empty()
+            status_message.empty()
+            stop_container.empty()
+            partial_container.empty()
 
         if not job.get("displayed"):
             with job["lock"]:
@@ -415,6 +493,14 @@ else:
             st.markdown(report_entry["topic"])
         with st.chat_message("assistant"):
             st.caption(f"Research report · {report_entry['date']}")
+            with st.expander("Workflow graph", expanded=False):
+                render_workflow_graph(
+                    st,
+                    current_agent="writer",
+                    progress=1.0,
+                    active=False,
+                    key="workflow_graph_report",
+                )
             st.markdown(report_entry["report"])
 
         download_columns = st.columns(2)
