@@ -2,13 +2,16 @@
 
 Research jobs are submitted to the queue and run one at a time by a
 daemon worker.  This keeps local Ollama memory use stable (one model
-load) and lets the Streamlit UI show queue position and progress.
+load) and lets the API show queue position and progress.
 """
 
 import queue
 import threading
 import time
 import uuid
+from time import perf_counter
+
+from app_logging import bind_log_context, log_event, log_exception, redact_secrets
 
 
 class ResearchJobQueue:
@@ -30,6 +33,7 @@ class ResearchJobQueue:
             self._jobs[job["id"]] = job
             job["queue_position"] = self._queued_count_locked()
             self._ensure_worker_locked()
+        log_event("job_queued", job_id=job["id"], queue_position=job["queue_position"])
         self._queue.put((job["id"], runner, args, kwargs))
         return job
 
@@ -62,19 +66,29 @@ class ResearchJobQueue:
             job["queue_position"] = 0
             job["status"] = "running"
             job["started_at"] = time.time()
-            try:
-                if job["cancel_event"].is_set():
-                    job["cancelled"] = True
-                else:
-                    runner(job, *args, **kwargs)
-            except Exception as error:  # pragma: no cover - defensive guard
-                job["error"] = str(error)
-            finally:
-                job["status"] = "completed"
-                job["done"] = True
-                with self._lock:
-                    self._jobs.pop(job_id, None)
-                self._queue.task_done()
+            started_at = perf_counter()
+            with bind_log_context(job_id=job_id):
+                log_event("job_started")
+                try:
+                    if job["cancel_event"].is_set():
+                        job["cancelled"] = True
+                    else:
+                        runner(job, *args, **kwargs)
+                except Exception as error:  # pragma: no cover - defensive guard
+                    job["error"] = redact_secrets(error)
+                    log_exception("job_unhandled_error", error)
+                finally:
+                    job["status"] = "completed"
+                    job["done"] = True
+                    job["finished_at"] = time.time()
+                    log_event(
+                        "job_finished",
+                        status="cancelled" if job.get("cancelled") else ("error" if job.get("error") else "completed"),
+                        duration_ms=(perf_counter() - started_at) * 1000,
+                    )
+                    with self._lock:
+                        self._jobs.pop(job_id, None)
+                    self._queue.task_done()
 
 
 _job_queue = ResearchJobQueue()

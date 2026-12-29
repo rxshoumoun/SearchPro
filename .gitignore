@@ -56,5 +56,15 @@ Thumbs.db
 # Logs
 *.log
 
+# Local documents and AI tool data
+/Documents/
+/.freebuff/
+/.agents/
+/.claude/
+
+# Node dependencies
+node_modules/
+
 #developer guide
 DEVELOPER_GUIDE.md
+DEPLOYMENT.md

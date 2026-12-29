@@ -1,19 +1,102 @@
+"""Structured logging helpers for SearchPro.
+
+Logs go to a rotating file (``searchpro.log``) by default.  Messages use
+``event key=value`` pairs so they can be filtered with ``src/log_tools.py``
+or the ``GET /api/logs`` endpoint.  Prompts, page contents, and API keys are
+never written to the log.
+"""
+
 import logging
+import os
+import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from langchain_core.messages import BaseMessage
 
 
 logger = logging.getLogger("searchpro")
 
+_CONTEXT: ContextVar[dict] = ContextVar("searchpro_log_context", default={})
+_SECRET_PATTERN = re.compile(r"(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{10,})")
 
-def configure_logging() -> logging.Logger:
-    """Send app logs to a file only. Keep the terminal clean."""
-    logger.setLevel(logging.INFO)
+
+def log_file_path() -> Path:
+    configured = os.getenv("SEARCHPRO_LOG_FILE")
+    if configured:
+        return Path(configured)
+    return Path(__file__).resolve().parents[1] / "searchpro.log"
+
+
+def redact_secrets(text: Any) -> str:
+    """Remove API keys and collapse whitespace for safe log output."""
+    safe_text = str(text)
+    for env_name in ("GOOGLE_API_KEY", "GROQ_API_KEY"):
+        secret = os.getenv(env_name)
+        if secret:
+            safe_text = safe_text.replace(secret, "[redacted]")
+    safe_text = _SECRET_PATTERN.sub("[redacted]", safe_text)
+    return re.sub(r"\s+", " ", safe_text).strip()
+
+
+def _format_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return f"{value:.2f}"
+    text = redact_secrets(value).replace(" ", "_")
+    if len(text) > 240:
+        text = text[:237] + "..."
+    return text or "none"
+
+
+def log_event(event: str, level: int = logging.INFO, **fields: Any) -> None:
+    """Write one structured log line: ``event key=value ...``."""
+    parts = [event]
+    context = _CONTEXT.get()
+    merged = {**context, **fields}
+    for key in sorted(merged):
+        value = merged[key]
+        if value is None:
+            continue
+        parts.append(f"{key}={_format_value(value)}")
+    logger.log(level, " ".join(parts))
+
+
+@contextmanager
+def bind_log_context(**fields: Any) -> Iterator[None]:
+    """Add key/value fields to every ``log_event`` call in this block."""
+    token = _CONTEXT.set({**_CONTEXT.get(), **fields})
+    try:
+        yield
+    finally:
+        _CONTEXT.reset(token)
+
+
+def log_exception(event: str, error: BaseException, **fields: Any) -> None:
+    """Log an error with its type and a redacted message."""
+    log_event(
+        event,
+        level=logging.ERROR,
+        error_type=type(error).__name__,
+        error=redact_secrets(error),
+        **fields,
+    )
+    logger.debug("%s traceback", event, exc_info=error)
+
+
+def configure_logging(
+    log_file: Optional[Any] = None,
+    level: Optional[Any] = None,
+) -> logging.Logger:
+    """Send app logs to a rotating file only. Keep the terminal clean."""
+    level_name = str(level or os.getenv("SEARCHPRO_LOG_LEVEL", "INFO")).upper()
+    logger.setLevel(getattr(logging, level_name, logging.INFO))
     logger.propagate = False
 
     # Silence third-party and root loggers so no log lines appear in the terminal.
@@ -28,10 +111,18 @@ def configure_logging() -> logging.Logger:
         "trafilatura",
         "langchain",
         "langchain_core",
+        "langchain_google_genai",
+        "langchain_groq",
         "langchain_ollama",
         "ollama",
         "streamlit",
         "watchdog",
+        "fastapi",
+        "starlette",
+        "uvicorn",
+        "uvicorn.error",
+        "uvicorn.access",
+        "multipart",
     ):
         third_party = logging.getLogger(name)
         third_party.setLevel(logging.CRITICAL)
@@ -41,9 +132,10 @@ def configure_logging() -> logging.Logger:
     if logger.handlers:
         return logger
 
-    log_path = Path(__file__).resolve().parents[1] / "searchpro.log"
+    path = Path(log_file) if log_file else log_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
     handler = RotatingFileHandler(
-        log_path,
+        path,
         maxBytes=2_000_000,
         backupCount=3,
         encoding="utf-8",

@@ -8,8 +8,8 @@ does, where the project uses it, and why it is there.
 
 ## 1. Runtime and Language
 
-### Python 3.8+
-- The language used for the whole project (Streamlit app, agents, database).
+### Python 3.10+
+- The language used for the whole project (FastAPI app, agents, database).
 - Standard library modules used by the project:
   - `threading` — background worker thread and cancel `Event`.
   - `queue` — FIFO job queue (`queue.Queue`) in `src/job_queue.py`.
@@ -25,36 +25,39 @@ does, where the project uses it, and why it is there.
 
 ## 2. User Interface
 
-### Streamlit (`streamlit`)
-- **What it does:** Turns a Python script into an interactive web app. It
-  reruns the script on every user action and keeps per-session state in
-  `st.session_state`.
-- **Where used:** `src/main.py`, `src/styles.py`, `src/documentation.py`,
-  `src/graph_ui.py`, `src/utils.py`.
+### FastAPI (`fastapi`, `uvicorn`)
+- **What it does:** Serves the REST API and the built React UI over HTTP.
+- **Where used:** `src/api.py`.
 - **How used:**
-  - Sidebar controls: provider selection, model name, base URL, API key,
-    recent report list (open, rename, delete).
-  - `st.session_state` stores the active research job and opened report.
-  - `st.progress` and `st.empty` show live progress while the worker thread
-    runs.
-  - `st.chat_message`, `st.chat_input`, `st.form` build the research view.
-  - `st.file_uploader` and `st.download_button` handle PDF upload and text
-    download.
-  - `st.markdown(..., unsafe_allow_html=True)` injects custom CSS from
-    `src/styles.py`.
-- **Version note:** `st.plotly_chart` is called without newer-only arguments
-  so Streamlit 1.28+ works.
+  - `POST /api/research` queues a research question, or a follow-up when
+    `chat_id` is set.
+  - `GET /api/jobs/{id}` returns job progress; `POST /api/jobs/{id}/cancel`
+    stops a job.
+  - `GET/PATCH/DELETE /api/chats` list, rename, delete, and export chats.
+  - `POST /api/uploads` accepts one or more PDFs (and an optional
+    `chat_id`), extracts text, stores the PDF and text, and returns metadata
+    only (no text preview). `GET /api/uploads` lists pending or chat uploads,
+    `DELETE /api/uploads/{id}` removes an upload, and
+    `GET /api/uploads/{id}/file` serves the original PDF.
+  - `POST /api/pdf/extract` extracts text from one uploaded PDF (kept for
+    compatibility).
+  - `POST/GET /api/logs` collect frontend errors and expose recent log
+    entries for debugging.
+  - Middleware logs every request with method, path, status, and duration.
+- **Static UI:** when `frontend/dist/index.html` exists, the API serves the
+  built single-page app.
 
-### Plotly (`plotly`)
-- **What it does:** Creates interactive JavaScript charts from Python.
-- **Where used:** `src/graph_ui.py`.
-- **How used:** `plotly.graph_objects` draws the research pipeline graph
-  (Researcher -> Analyst -> Writer). Nodes change color by state:
-  - green = done
-  - blue = running
-  - grey = waiting
-- The figure is rendered inside Streamlit with `st.plotly_chart` in static
-  mode (no toolbar) with a transparent background to match the dark theme.
+### React (`react`, `vite`, `react-markdown`, `remark-gfm`)
+- **What it does:** Minimal chat UI in `frontend/`.
+- **How used:**
+  - `App.jsx` holds the open chat, active job, and model settings.
+  - Polls `GET /api/jobs/{id}` every 400 ms for stage progress and writer
+    preview text.
+  - `ReportCard.jsx` renders Markdown, turns valid `[n]` citations into
+    links to the source list, and offers Markdown/plain-text download.
+  - `citations.js` strips invalid citation numbers and leaves code blocks
+    untouched.
+  - Vite dev server proxies `/api` to `http://127.0.0.1:8000`.
 
 ---
 
@@ -130,9 +133,27 @@ does, where the project uses it, and why it is there.
 ### SearXNG (external tool)
 - **What it does:** A self-hosted meta search engine. SearchPro calls its
   JSON API at `GET {SEARXNG_URL}/search?q=<topic>&format=json`.
-- **Where used:** `src/search_utils.py` (`search_searxng`).
+- **Where used:** `src/search_utils.py` (`search_searxng`,
+  `tiered_research_search`, `@tool academic_research_search`).
 - **Config:** `SEARXNG_URL` environment variable, default
   `http://localhost:8080`.
+- **Tiered search:** Tier 1 calls `categories=science` with engines
+  `arxiv,google scholar,semantic scholar,crossref` and tags results
+  `primary_academic`. Ranking order is: `user_document` (user uploaded PDFs),
+  `primary_academic`, related web articles and websites, and last general
+  information sites such as Wikipedia. When fewer than
+  `min_academic_results` (default 3) results are valid, it also runs a targeted query
+  `site:ieeexplore.ieee.org OR site:dl.acm.org OR site:link.springer.com`.
+  Tier 2 runs only when Tier 1 returns fewer than `min_academic_results`
+  results or fails; it uses `duckduckgo,brave,wikipedia`, drops
+  `pinterest.com`, `quora.com`, and `reddit.com`, and tags results
+  `secondary_web`. Results are deduplicated by URL, ranked with
+  authoritative academic domains (`ieeexplore.ieee.org`, `arxiv.org`,
+  `scholar.google.com`, `semanticscholar.org`, `dl.acm.org`, `springer.com`,
+  `sciencedirect.com`, `nature.com`, `ncbi.nlm.nih.gov`) first, capped at 8,
+  and returned with `title`, `url`, `snippet`, `engine`, and `source_tier`.
+  Connection errors and timeouts return an empty list, so the LangGraph
+  workflow continues without crashing.
 
 ---
 
@@ -166,12 +187,22 @@ does, where the project uses it, and why it is there.
 - **What it does:** Embedded file database, no server needed.
 - **Where used:** `src/database.py`.
 - **How used:** `Database` class stores reports in `research_cache.db`:
-  - table `research_cache` (id, topic, topic_hash, report, created_at).
+  - table `research_cache` (id, topic, topic_hash, report, messages,
+    created_at, updated_at).
+  - One row is one chat entry. The `messages` JSON column stores every turn
+    (question, report, citations, time), so follow-up questions update the
+    same row and never create a new database entry.
   - SHA-256 `topic_hash` gives O(log n) cache lookup via
     `idx_topic_hash`.
   - `idx_research_cache_created_at` speeds up the recent history query.
   - Cache key includes a provider/model namespace, so the same topic can
     have separate reports per model.
+  - Older databases are migrated in place: missing columns are added and
+    existing reports become a single turn.
+  - table `uploads` (id, chat_id, filename, text, pdf_data, char_count,
+    created_at). `chat_id` is NULL for pending uploads. When a research job
+    starts, pending or selected uploads are attached to the new chat, reused
+    by follow-ups, and deleted with the chat.
 
 ---
 
@@ -179,10 +210,25 @@ does, where the project uses it, and why it is there.
 
 ### pypdf (`pypdf`)
 - **What it does:** Pure-Python PDF reader.
-- **Where used:** `src/pdf_utils.py`.
+- **Where used:** `src/pdf_utils.py`, `src/pdf_export.py` (tests).
 - **How used:** `PdfReader(BytesIO(data))` reads an uploaded PDF and
   `page.extract_text()` extracts text from every page.
 - Errors of type `PyPdfError` are shown to the user in the UI.
+- **Uploaded PDFs in research:** multiple PDFs can be uploaded per chat.
+  Each stored PDF becomes a source with `source_tier: user_document` and is
+  ranked before `primary_academic` and `secondary_web` sources. The UI does
+  not show extracted text; it shows the file list and a warning when a PDF
+  has no extractable text. RAG samples chunks across the whole document and
+  always keeps the best chunks of uploaded PDFs. If a PDF has no text, the
+  upload stays listed with a warning and is skipped as a research source.
+
+### fpdf2 (`fpdf2`)
+- **What it does:** Pure-Python PDF writer with core fonts, no extra tools.
+- **Where used:** `src/pdf_export.py`.
+- **How used:** `GET /api/chats/{id}/export?format=pdf&up_to=N` builds one
+  PDF with the chat reports 1 to N (all reports when `up_to` is omitted).
+  Markdown is converted to plain text blocks with headings, lists, quotes,
+  and code. Each report starts on a new page and ends with its sources.
 
 ---
 
@@ -190,18 +236,23 @@ does, where the project uses it, and why it is there.
 
 ### python-dotenv (`dotenv`)
 - **What it does:** Loads environment variables from a `.env` file.
-- **Where used:** `src/main.py` (`load_dotenv()` at startup).
+- **Where used:** `src/api.py` (`load_dotenv()` at app startup).
 - **Used for:** `GOOGLE_API_KEY`, `GROQ_API_KEY`, `SEARXNG_URL`,
   `OLLAMA_MODEL`, `OLLAMA_BASE_URL`.
 
 ### Logging (`logging`, standard library)
 - **What it does:** Writes rotating structured log lines to `searchpro.log`
   (2 MB per file, 3 backups).
-- **Where used:** `src/app_logging.py`, `src/search_utils.py`,
-  `src/main.py`.
-- **What is logged:** timings, token counts, Ollama metrics, result counts,
-  error types, and job start/finish. Prompts, responses, topics, and URLs are
-  not logged.
+- **Where used:** `src/app_logging.py`, `src/api.py`, `src/research_jobs.py`,
+  `src/database.py`, `src/job_queue.py`, `src/rag.py`.
+- **What is logged:** request method/path/status/duration, job lifecycle,
+  agent stages, LLM timings and token counts, Ollama metrics, citation
+  refinement counts, database writes, and error types. Prompts, responses,
+  page contents, topics, URLs, and API keys are not logged.
+- **`log_event`:** writes `event key=value` lines with redacted values and
+  request/job/chat context.
+- **`log_tools.py`:** CLI and API helper to filter logs by level or event and
+  to summarize counts.
 - **`invoke_with_timing`:** wraps every LLM call to log duration and size
   without logging content.
 
@@ -219,18 +270,21 @@ does, where the project uses it, and why it is there.
 
 | File | Role |
 | --- | --- |
-| `src/main.py` | Streamlit UI, sidebar, job submission, progress, report view. |
+| `src/api.py` | FastAPI app: research, jobs, chats, PDF, logs, static UI. |
+| `src/research_jobs.py` | Job manager, progress snapshots, job runner. |
 | `src/agents.py` | LLM factory, three agent chains, linear LangGraph workflow. |
 | `src/job_queue.py` | FIFO queue + single background worker thread for research jobs. |
-| `src/graph_ui.py` | Plotly pipeline graph figure and Streamlit render helper. |
-| `src/search_utils.py` | SearXNG search, parallel page download/extraction, sources section. |
-| `src/research_service.py` | Cache-first research runner. |
-| `src/database.py` | SQLite report cache, history, rename/delete. |
+| `src/search_utils.py` | SearXNG search, tiered academic search tool, parallel page extraction, citation refinement. |
+| `src/rag.py` | Local embedding RAG over retrieved pages. |
+| `src/research_service.py` | Cache-first research, chat turns, follow-up history. |
+| `src/database.py` | SQLite chats, turns, uploads, history, rename/delete, migration. |
 | `src/pdf_utils.py` | PDF text extraction. |
-| `src/utils.py` | Markdown to plain text export, callback helper. |
-| `src/styles.py` | Page config and custom dark CSS. |
-| `src/app_logging.py` | Rotating file logger and LLM timing wrapper. |
-| `src/documentation.py` | In-app documentation page. |
+| `src/pdf_export.py` | Export chat reports as one PDF, with an optional cutoff report. |
+| `src/utils.py` | Markdown to plain text export. |
+| `src/app_logging.py` | Rotating file logger, structured events, LLM timing wrapper. |
+| `src/log_tools.py` | Log parsing, filtering, summary, CLI. |
+| `frontend/` | React + Vite chat UI and citation tests. |
+| `dev.py` | Start the backend and the Vite dev server with one command. |
 
 ---
 

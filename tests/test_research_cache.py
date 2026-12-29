@@ -10,7 +10,12 @@ from unittest.mock import Mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from database import Database
-from research_service import get_or_run_research
+from research_service import (
+    append_follow_up,
+    build_chat_sources,
+    build_history_text,
+    get_or_run_research,
+)
 
 
 class ResearchCacheTests(unittest.TestCase):
@@ -172,6 +177,159 @@ class ResearchCacheTests(unittest.TestCase):
 
         self.assertEqual([report["topic"] for report in recent_reports], ["successful topic"])
 
+    def test_append_turn_keeps_one_database_row_per_chat(self):
+        chat_id = self.database.cache_research(
+            "Solar power",
+            "First report [1]",
+            citations=[{"id": 1, "title": "One", "url": "https://example.com/one", "cited": True}],
+        )
+
+        updated = self.database.append_turn(
+            chat_id,
+            "What are the costs?",
+            "Second report [1]",
+            citations=[{"id": 1, "title": "Two", "url": "https://example.com/two", "cited": True}],
+        )
+
+        self.assertEqual(updated["id"], chat_id)
+        self.assertEqual(updated["turn_count"], 2)
+        self.assertEqual([turn["question"] for turn in updated["messages"]], ["Solar power", "What are the costs?"])
+        self.assertEqual(updated["report"], "Second report [1]")
+        self.assertEqual(updated["citations"][0]["url"], "https://example.com/two")
+
+        with self.database._connection() as connection:
+            row_count = connection.execute("SELECT COUNT(*) FROM research_cache").fetchone()[0]
+        self.assertEqual(row_count, 1)
+
+        chat = self.database.get_chat(chat_id)
+        self.assertEqual(chat["turn_count"], 2)
+        self.assertIsNone(self.database.get_chat(9999))
+
+    def test_append_turn_rejects_unknown_chat(self):
+        with self.assertRaises(KeyError):
+            self.database.append_turn(9999, "Question", "Report")
+
+    def test_save_research_plan_updates_same_row_without_new_chat(self):
+        chat_id = self.database.cache_research(
+            "Solar power",
+            "First report [1]",
+            citations=[{"id": 1, "title": "One", "url": "https://example.com/one", "cited": True}],
+        )
+        plan_citations = [
+            {"id": 1, "title": "One", "url": "https://example.com/one", "cited": True}
+        ]
+
+        updated = self.database.save_research_plan(
+            chat_id,
+            "## Problem Statement\n\nPlan [1].\n\n## Sources\n\n[1] One",
+            plan_citations,
+        )
+
+        self.assertEqual(updated["id"], chat_id)
+        self.assertEqual(updated["turn_count"], 1)
+        self.assertEqual(updated["plan"]["citations"][0]["url"], "https://example.com/one")
+        self.assertIn("## Problem Statement", updated["plan"]["content"])
+        self.assertTrue(updated["plan"]["created_at"])
+
+        with self.database._connection() as connection:
+            row_count = connection.execute("SELECT COUNT(*) FROM research_cache").fetchone()[0]
+        self.assertEqual(row_count, 1)
+        self.assertEqual(
+            self.database.get_chat(chat_id)["plan"]["content"],
+            updated["plan"]["content"],
+        )
+        self.assertIsNone(self.database.get_chat(chat_id)["messages"][0].get("plan"))
+
+        with self.assertRaises(KeyError):
+            self.database.save_research_plan(9999, "Plan")
+
+    def test_build_chat_sources_dedupes_across_turns(self):
+        chat = {
+            "messages": [
+                {
+                    "citations": [
+                        {"id": 1, "title": "One", "url": "https://example.com/one"},
+                        {"id": 2, "title": "Two", "url": "https://example.com/two"},
+                    ]
+                },
+                {
+                    "citations": [
+                        {"id": 1, "title": "One again", "url": "https://example.com/one"},
+                        {"id": 2, "title": "Three", "url": "https://example.com/three"},
+                    ]
+                },
+            ]
+        }
+
+        sources = build_chat_sources(chat)
+
+        self.assertEqual(
+            [source["url"] for source in sources],
+            [
+                "https://example.com/one",
+                "https://example.com/two",
+                "https://example.com/three",
+            ],
+        )
+        self.assertEqual(sources[0]["title"], "One")
+        self.assertEqual(build_chat_sources({"messages": []}), [])
+        self.assertEqual(build_chat_sources({"messages": [{"citations": []}]}), [])
+
+    def test_follow_up_uses_chat_history_and_appends_turn(self):
+        chat_id = self.database.cache_research("Solar power", "First report [1]")
+        captured = {}
+
+        def run_workflow(chat):
+            captured["history"] = build_history_text(chat["messages"])
+            captured["topic"] = chat["topic"]
+            return {
+                "final_report": "Second report [1]",
+                "citations": [{"id": 1, "title": "One", "url": "https://example.com/one", "cited": True}],
+            }
+
+        result = append_follow_up(chat_id, "What are the costs?", self.database, run_workflow)
+
+        self.assertEqual(result["chat"]["id"], chat_id)
+        self.assertEqual(result["chat"]["turn_count"], 2)
+        self.assertEqual(result["turn"]["question"], "What are the costs?")
+        self.assertEqual(result["turn"]["report"], "Second report [1]")
+        self.assertIn("Solar power", captured["history"])
+        self.assertIn("First report", captured["history"])
+        self.assertEqual(captured["topic"], "Solar power")
+
+    def test_cancelled_or_failed_follow_up_does_not_append_a_turn(self):
+        chat_id = self.database.cache_research("Solar power", "First report [1]")
+
+        cancelled = append_follow_up(
+            chat_id,
+            "More details",
+            self.database,
+            lambda _chat: {"cancelled": True, "final_report": ""},
+        )
+        failed = append_follow_up(
+            chat_id,
+            "More details",
+            self.database,
+            lambda _chat: {"final_report": "Error generating report: failed"},
+        )
+
+        self.assertIsNone(cancelled)
+        self.assertIsNone(failed)
+        self.assertEqual(self.database.get_chat(chat_id)["turn_count"], 1)
+
+    def test_history_text_limits_old_turns(self):
+        turns = [
+            {"question": f"Question {index}", "report": f"Report {index}\n\n## Sources\n\n[1] x"}
+            for index in range(5)
+        ]
+
+        history = build_history_text(turns)
+
+        self.assertNotIn("Question 0", history)
+        self.assertNotIn("Question 1", history)
+        self.assertIn("Question 4", history)
+        self.assertNotIn("## Sources", history)
+
     def test_existing_database_rows_are_backfilled_with_topic_hashes(self):
         old_db_path = str(Path(self.temp_dir.name) / "old_cache.db")
         connection = sqlite3.connect(old_db_path)
@@ -197,6 +355,13 @@ class ResearchCacheTests(unittest.TestCase):
         cached = migrated_database.get_cached_report("existing topic")
         self.assertIsNotNone(cached)
         self.assertEqual(cached["report"], "existing report")
+        self.assertEqual(cached["turn_count"], 1)
+        self.assertEqual(cached["messages"][0]["question"], "Existing Topic")
+        self.assertTrue(cached["updated_at"])
+
+        chat = migrated_database.get_chat(cached["id"])
+        self.assertEqual(chat["messages"][0]["report"], "existing report")
+        self.assertIsNone(chat["plan"])
 
 
 if __name__ == "__main__":
